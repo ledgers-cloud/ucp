@@ -1,204 +1,199 @@
-# Google Integration for LEDGERS (Catalog Sync + UCP) — End-to-End Guide
+# Google Integration for LEDGERS
 
-This document explains, from scratch, how LEDGERS connects to Google so that:
+End-to-end implementation guide for:
 
-1. Merchants can **sync their catalog** to **Google Merchant Center** (Shopping).
-2. Later (optional), merchants can also support **UCP checkout** on Google AI
-   surfaces (AI Mode, Gemini) through the `ucp-ledgers-adapter`.
+1. Catalog sync from LEDGERS to Google Merchant Center (GMC)
+2. Optional UCP checkout support on Google AI surfaces through `ucp-ledgers-adapter`
 
-Keep this document updated as the implementation progresses.
-
----
-
-## 1. Mental model — four independent layers
-
-| # | Layer | Purpose | Where it lives |
-|---|-------|---------|----------------|
-| 1 | **LEDGERS catalog** | Source of truth (products, price, GST, images). | LEDGERS DB / APIs |
-| 2 | **Google Merchant Center (GMC)** | Google’s database of a merchant’s products + policies. Identified by a numeric **Merchant ID** (example: `5767510188`). | `merchants.google.com` |
-| 3 | **Google Cloud project + credentials** | How programs authenticate to Google APIs. Contains the **OAuth Client ID** + **Client Secret**. | `console.cloud.google.com` |
-| 4 | **LEDGERS backends** | `IN-Ledgers-Catalog` (Laravel UI + OAuth callback) and `ucp-ledgers-adapter` (FastAPI, catalog sync + UCP endpoints). | This repo + Laravel repo |
-
-**Catalog sync** and **UCP checkout** are **separate** features. They can be
-shipped independently. Plan them as two initiatives.
+This document is intended for product, backend, and DevOps teams shipping this integration in phases.
 
 ---
 
-## 2. Terminology cheat sheet
+## Table of Contents
 
-- **Merchant ID** (numeric, e.g. `5767510188`): Google Merchant Center account
-  id for one business.
-- **OAuth Client ID** (`…apps.googleusercontent.com`): identifies **your app**
-  to Google. Public-ish, not a secret.
-- **OAuth Client Secret** (`GOCSPX-…`): paired with the client id. **Secret**.
-  Must only exist in **server `.env`**. Rotate if exposed.
-- **Refresh token**: long-lived per-user credential your backend uses to get
-  fresh access tokens without the user present.
-- **Scopes**: permissions the user grants, e.g.
-  `https://www.googleapis.com/auth/content` for Shopping/Merchant.
-- **`bid`**: the internal LEDGERS business id. One user email can own many
-  `bid`s; each `bid` has its own Google Merchant connection.
+- [Scope and Delivery Strategy](#scope-and-delivery-strategy)
+- [Architecture Layers](#architecture-layers)
+- [Terminology](#terminology)
+- [End-to-End Flow](#end-to-end-flow)
+- [Data Model (LEDGERS)](#data-model-ledgers)
+- [Environment Variables](#environment-variables)
+- [Current Repository State](#current-repository-state)
+- [Implementation Backlog](#implementation-backlog)
+- [Common Pitfalls](#common-pitfalls)
+- [Quick Reference](#quick-reference)
+- [Security Notes](#security-notes)
 
 ---
 
-## 3. The end-to-end flow
+## Scope and Delivery Strategy
 
-### Phase A — Per-merchant Google setup (one time per business)
+Catalog sync and UCP checkout are separate initiatives and should be shipped independently.
 
-1. Merchant has a Google account.
-2. **Create/connect Merchant Center**
-   (`merchants.google.com`). Store the numeric **Merchant ID** against
-   `bid` in LEDGERS.
-3. Complete Merchant Center onboarding:
-   - Business information, country, currency.
-   - **Shipping** and **returns** policies.
-   - **Tax** configuration (for India, GST-aware pricing).
-4. **Verify and claim the website** used for the storefront.
+- **Phase 1 (Now):** Merchant Center OAuth + product catalog sync
+- **Phase 2 (Later):** UCP checkout + Google Pay + order status sync
 
-Automation note: Merchant Center accounts can be created via Merchant API’s
-`accounts.createAndConfigure`, but that requires a provider/advanced account
-relationship with Google. Start with **assisted manual onboarding**, automate
-later.
+Do not block Phase 1 on UCP readiness.
 
-### Phase B — LEDGERS-side Google Cloud setup (one time, owned by Ledgers)
+---
 
-1. One **Google Cloud project** owned by Ledgers.
-2. Enable APIs:
-   - **Merchant API** (or **Content API for Shopping**, depending on migration state).
-   - Any other Google APIs required later (e.g. Google Pay merchant, UCP-related).
-3. **OAuth consent screen**:
-   - App name, logos, privacy policy, terms of service URLs.
-   - Add scopes: at minimum `openid`, `email`, `https://www.googleapis.com/auth/content`.
-   - Complete **app verification** if Google flags scopes as sensitive.
-4. **Credentials → OAuth 2.0 Client (Web)**:
-   - **Authorized JavaScript origins**: every public origin LEDGERS uses.
-   - **Authorized redirect URIs**: every exact return URL the app will use.
+## Architecture Layers
+
+| Layer | Purpose | Lives In |
+|---|---|---|
+| LEDGERS catalog | Source of truth for products, price, GST, images | LEDGERS DB/APIs |
+| Google Merchant Center (GMC) | Product + policy store per merchant (numeric Merchant ID) | `merchants.google.com` |
+| Google Cloud project + credentials | OAuth client and API enablement | `console.cloud.google.com` |
+| LEDGERS backends | OAuth callback, sync workers, optional UCP APIs | Laravel repo + this repo |
+
+---
+
+## Terminology
+
+- **Merchant ID:** Numeric Google Merchant Center account ID (example: `5767510188`)
+- **OAuth Client ID:** App identifier (`...apps.googleusercontent.com`)
+- **OAuth Client Secret:** Server-only secret paired with the Client ID
+- **Refresh token:** Long-lived credential used server-side to mint access tokens
+- **Scopes:** Granted permissions (for sync, include `https://www.googleapis.com/auth/content`)
+- **`bid`:** Internal LEDGERS business ID; integrations are stored per `bid`
+
+---
+
+## End-to-End Flow
+
+### A) Merchant Setup (per business)
+
+1. Merchant signs in with a Google account.
+2. Merchant creates/connects Merchant Center account and shares/stores Merchant ID in LEDGERS.
+3. Merchant completes business onboarding (shipping, returns, tax, GST-aware setup).
+4. Merchant verifies and claims storefront domain.
+
+> Note: Merchant account creation can be automated later via Merchant API (`accounts.createAndConfigure`) once partner requirements are met. Start with assisted manual onboarding.
+
+### B) LEDGERS Google Cloud Setup (one-time, platform-owned)
+
+1. Create a Google Cloud project (Ledgers-owned).
+2. Enable required APIs:
+   - Merchant API (or Content API for Shopping during migration period)
+3. Configure OAuth consent screen:
+   - Branding, privacy policy, terms
+   - Scopes: `openid`, `email`, `https://www.googleapis.com/auth/content`
+   - Complete verification if required
+4. Create OAuth 2.0 Client (Web):
+   - Authorized JS origins for all public environments
+   - Authorized redirect URIs for exact callback URLs:
      - `https://indev.ledgers.cloud/catalog/manage-catalog`
      - production URL(s)
-     - local dev URLs (e.g. `http://127.0.0.1:8000/...`)
-   - Copy **Client ID** and **Client Secret** into secret storage.
+     - local dev URL(s)
 
-Common failure: `Error 400: redirect_uri_mismatch` means the `redirect_uri`
-sent by the app is not byte-for-byte in the Console list (scheme, host, path,
-trailing slash).
+> Common error: `redirect_uri_mismatch` means redirect URI in code does not exactly match Console config (scheme, host, path, slash).
 
-### Phase C — User journey in the LEDGERS app
+### C) User Journey in LEDGERS UI
 
 1. Merchant opens **Manage Catalog**.
-2. Clicks **Google sale** (button added to the catalog card toolbar in
-   `src/views/Catalog/manage-catalog.blade.php`).
-3. Browser goes to `https://accounts.google.com/o/oauth2/v2/auth?...` with
-   `client_id`, `scope`, `redirect_uri`, `response_type=code`,
-   `access_type=offline`, `prompt=consent`, `state` (CSRF).
-4. Merchant picks the Google account that owns their Merchant Center.
-5. Consent screen lists only the scopes you registered. Merchant clicks
-   **Continue**.
-6. Google redirects to
-   `https://indev.ledgers.cloud/catalog/manage-catalog?code=…&state=…`.
-7. Laravel **callback controller**:
-   - Validates `state` against the CSRF token.
-   - POSTs to `https://oauth2.googleapis.com/token` with `code`, `client_id`,
-     **`client_secret`**, `redirect_uri`, `grant_type=authorization_code`.
-   - Receives `access_token`, `refresh_token`, `expires_in`, `id_token`.
-   - Decodes `id_token` to get the user’s Google `sub` and email (identity).
-   - Persists tokens per `bid`.
-8. UI shows **Connected** state for that business.
+2. Merchant clicks **Google sale**.
+3. Browser navigates to Google OAuth authorize endpoint with:
+   - `client_id`
+   - `scope`
+   - `redirect_uri`
+   - `response_type=code`
+   - `access_type=offline`
+   - `prompt=consent`
+   - `state` (CSRF)
+4. Merchant selects account and grants consent.
+5. Google redirects back to:
+   - `https://indev.ledgers.cloud/catalog/manage-catalog?code=...&state=...`
+6. Laravel callback handler:
+   - validates `state`
+   - exchanges `code` at `https://oauth2.googleapis.com/token`
+   - receives `access_token`, `refresh_token`, `expires_in`, `id_token`
+   - decodes `id_token` for `sub` and email
+   - stores credentials per `bid`
+7. UI displays connection status as **Connected**.
 
-### Phase D — Catalog sync (the part that puts products on Google)
+### D) Catalog Sync Worker (server-side)
 
-Sync runs **server-side**, not in the browser.
+For each connected `bid`:
 
-Per enabled `bid`:
-
-1. Load stored `refresh_token`, exchange for fresh `access_token`.
-2. Read the current LEDGERS catalog (existing APIs).
-3. Map each LEDGERS product to the Google product schema:
+1. Exchange `refresh_token` for fresh `access_token`.
+2. Load latest LEDGERS catalog.
+3. Map LEDGERS product into Google schema:
    - `offerId`, `title`, `description`
-   - `price {value, currency=INR}`
+   - `price { value, currency=INR }`
    - `availability` (`in_stock`, `out_of_stock`)
    - `imageLink`, `additionalImageLinks`
-   - `brand`, `gtin` / `mpn` if available
-   - `shipping`, `tax`
-   - India: HSN / GST related fields as required
-4. Call Merchant API / Content API to **insert / update / delete** products
-   for that **Merchant ID**.
-5. Record per-product sync status: `synced`, `error`, `disapproved (reason)`.
+   - `brand`, `gtin`/`mpn` (if available)
+   - shipping/tax fields
+   - India-specific HSN/GST attributes as required
+4. Call Merchant/Content API for insert/update/delete by Merchant ID.
+5. Persist product-level status (`synced`, `error`, `disapproved` + reason).
 
-**Event-driven sync**
+Recommended sync pattern:
 
-- On LEDGERS catalog create/update/delete, enqueue a sync job for that single
-  product.
-- A scheduled full-resync reconciles drift (daily/weekly).
+- Event-driven sync on product CRUD
+- Scheduled full reconciliation daily/weekly
 
-### Phase E (optional, later) — UCP checkout
+### E) Optional Later: UCP Checkout
 
-UCP is a **separate** Google program from Merchant Center Shopping.
-
-Implementation scope (covered by `ucp-ledgers-adapter`):
-
-1. Publish **UCP business profile** at `/.well-known/ucp-business-profile`
-   with real Indiafilings (or each merchant) data.
-2. Implement three checkout endpoints: create session, update session,
-   complete session. Already scaffolded in `main.py`.
-3. Set up **Google Pay** for each merchant.
-4. Join UCP waitlist, complete approval.
-5. Implement order status sync webhooks.
-
-Do not block catalog sync on UCP. Ship catalog first.
+1. Publish `/.well-known/ucp-business-profile` with production merchant data.
+2. Implement UCP checkout endpoints (create/update/complete session).
+3. Complete Google Pay merchant onboarding.
+4. Join UCP program/waitlist and complete approval.
+5. Add order status webhook/sync support.
 
 ---
 
-## 4. Data model (LEDGERS side)
+## Data Model (LEDGERS)
 
-Suggested table, one row per connected business:
+### `google_connections` (one row per connected business)
 
-```
-google_connections
-──────────────────
+```text
 id                         bigint pk
 bid                        string / fk -> businesses.bid
-google_sub                 string   -- Google user id (from id_token)
+google_sub                 string
 google_email               string
-merchant_center_id         string   -- numeric, e.g. 5767510188
-scopes                     text     -- space-separated scopes granted
-refresh_token_encrypted    text     -- encrypted at rest
-access_token_cache         text     -- optional
+merchant_center_id         string
+scopes                     text
+refresh_token_encrypted    text
+access_token_cache         text (optional)
 access_token_expires_at    timestamp
 status                     enum(connected, disconnected, error)
 last_error                 text
 last_synced_at             timestamp
-created_at, updated_at     timestamps
+created_at                 timestamp
+updated_at                 timestamp
 ```
 
-Per-product sync status (optional table):
+### `google_product_sync` (optional)
 
-```
-google_product_sync
-───────────────────
-id, bid, ledgers_product_id, google_offer_id,
-last_status (synced|error|disapproved),
-last_error, last_synced_at
+```text
+id
+bid
+ledgers_product_id
+google_offer_id
+last_status (synced | error | disapproved)
+last_error
+last_synced_at
 ```
 
 ---
 
-## 5. Environment variables
+## Environment Variables
 
-### `IN-Ledgers-Catalog` (Laravel)
+### Laravel (`IN-Ledgers-Catalog`)
 
-```
+```dotenv
 GOOGLE_OAUTH_CLIENT_ID=xxxxxxxxxxxx.apps.googleusercontent.com
-GOOGLE_OAUTH_CLIENT_SECRET=GOCSPX-xxxxxxxxxxxxxxxx        # server only
+GOOGLE_OAUTH_CLIENT_SECRET=GOCSPX-xxxxxxxxxxxxxxxx
 GOOGLE_OAUTH_REDIRECT_URI=https://indev.ledgers.cloud/catalog/manage-catalog
 GOOGLE_OAUTH_SCOPES="openid email https://www.googleapis.com/auth/content"
-GOOGLE_MERCHANT_CENTER_ACCOUNT_ID=                        # per-bid in DB preferred
+GOOGLE_MERCHANT_CENTER_ACCOUNT_ID=
 ```
 
-### `ucp-ledgers-adapter` (FastAPI)
+### FastAPI (`ucp-ledgers-adapter`)
 
 Existing:
 
-```
+```dotenv
 LEDGERS_AUTH_TOKEN=...
 DEFAULT_BUSINESS_NAME=Demo Ledgers
 UCP_BASE_URL=https://your-domain
@@ -206,82 +201,78 @@ UCP_VERSION=2025-01-15
 MERCHANT_CENTER_ID=...
 ```
 
-Recommended (for catalog sync worker, when added):
+Recommended for sync worker:
 
-```
+```dotenv
 GOOGLE_OAUTH_CLIENT_ID=...
 GOOGLE_OAUTH_CLIENT_SECRET=...
 GOOGLE_TOKEN_ENDPOINT=https://oauth2.googleapis.com/token
 GOOGLE_MERCHANT_API_BASE=https://merchantapi.googleapis.com
 ```
 
-**Never** put `*_SECRET` values in any `.blade.php`, JS file, or the
-frontend bundle.
-
 ---
 
-## 6. Current state in this repo
+## Current Repository State
 
 - `IN-Ledgers-Catalog/src/views/Catalog/manage-catalog.blade.php`
-  - Adds **Google sale** button in the catalog card header.
-  - Builds the OAuth authorize URL from `GOOGLE_OAUTH_CLIENT_ID` and
-    `GOOGLE_OAUTH_REDIRECT_URI` env vars, with scopes
-    `https://www.googleapis.com/auth/content openid email`.
-  - Default redirect URI is hard-pinned to
-    `https://indev.ledgers.cloud/catalog/manage-catalog` (no trailing slash)
-    to avoid `redirect_uri_mismatch` caused by `APP_URL` drift.
+  - Adds **Google sale** button in catalog card header
+  - Builds OAuth URL from `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_REDIRECT_URI`
+  - Uses `content openid email` scopes
+  - Keeps redirect URI pinned to avoid `redirect_uri_mismatch` due to URL drift
 - `ucp-ledgers-adapter/main.py`
-  - UCP business profile + checkout endpoints scaffolded.
-  - Not yet doing Google catalog sync.
-
-## 7. Work still to do
-
-Catalog sync:
-
-- [ ] Google Cloud: add redirect URI, add `content` scope on consent screen,
-      rotate client secret that was exposed.
-- [ ] Laravel: add `GoogleOAuthController@callback` to handle `?code=` on
-      `/catalog/manage-catalog`, exchange for tokens, store per `bid`.
-- [ ] DB migration for `google_connections` (and optionally
-      `google_product_sync`).
-- [ ] Mapper LEDGERS product → Google product schema.
-- [ ] Background job / cron to push and reconcile products per enabled `bid`.
-- [ ] UI: show connection status, last sync time, per-product errors,
-      disconnect action.
-
-UCP (later):
-
-- [ ] Real Indiafilings domain + TLS for `/.well-known/ucp-business-profile`.
-- [ ] Update business profile fields to real values (website, support email,
-      services URL).
-- [ ] Google Pay merchant onboarding.
-- [ ] Join UCP waitlist, obtain approval.
-- [ ] Order status webhooks / sync.
+  - UCP profile + checkout endpoints scaffolded
+  - Catalog sync not yet implemented
 
 ---
 
-## 8. Common pitfalls
+## Implementation Backlog
 
-- **`redirect_uri_mismatch`**: URI in code must exactly equal an entry in
-  Google Cloud Console (scheme, host, path, trailing slash).
-- **Consent screen only shows “Email”**: you didn’t request the `content`
-  scope, so the returned token cannot touch Merchant/Shopping APIs.
-- **Client secret in Blade/JS**: it must only exist server-side. Rotate if
-  leaked.
-- **One OAuth, many businesses**: design per-`bid` storage; one Google
-  account can manage multiple Merchant Center accounts.
-- **Manual onboarding vs partner automation**: start manual, automate with
-  Merchant API when the partner program is in place.
+### Catalog Sync (priority)
+
+- [ ] Add redirect URI + `content` scope in Google Cloud consent configuration
+- [ ] Rotate any previously exposed client secret
+- [ ] Implement Laravel OAuth callback handler on `/catalog/manage-catalog`
+- [ ] Add DB migration for `google_connections` (and optionally `google_product_sync`)
+- [ ] Build product mapper: LEDGERS schema -> Google schema
+- [ ] Add background jobs/cron for push + reconciliation
+- [ ] Add UI state: connected/disconnected, last sync, per-product errors, disconnect action
+
+### UCP (later)
+
+- [ ] Configure production domain + TLS for UCP well-known profile
+- [ ] Update UCP profile values with real business data
+- [ ] Complete Google Pay merchant onboarding
+- [ ] Join UCP approval flow
+- [ ] Add order status webhook/sync
 
 ---
 
-## 9. Quick reference — what each Google thing is for
+## Common Pitfalls
 
-| Thing | Used for |
-|-------|----------|
-| Merchant ID (numeric) | Identifies the merchant inside Google Pay / Merchant Center. |
-| OAuth Client ID | Identifies *this Ledgers app* to Google. |
-| OAuth Client Secret | Server-side token exchange. Never ship to browser. |
-| Refresh token | Long-lived per-user key the backend uses to keep syncing. |
-| `content` scope | Permission to read/write the merchant’s product data. |
-| UCP profile | Tells Google what commerce capabilities you support, used only for UCP checkout path. |
+- `redirect_uri_mismatch`: callback URI must match Google Console exactly
+- Consent screen only shows email scope: `content` scope missing from request/config
+- Client secret leaked in frontend templates/scripts: secrets must stay server-side
+- Multi-business account model ignored: one Google account can manage multiple businesses; persist per `bid`
+- Attempting full automation too early: start manual onboarding, then automate with partner setup
+
+---
+
+## Quick Reference
+
+| Item | Purpose |
+|---|---|
+| Merchant ID (numeric) | Identifies merchant in Merchant Center |
+| OAuth Client ID | Identifies LEDGERS app to Google |
+| OAuth Client Secret | Server-side token exchange secret |
+| Refresh Token | Long-lived credential for backend sync |
+| `content` Scope | Permission to manage product data |
+| UCP Profile | Declares checkout capability for UCP path |
+
+---
+
+## Security Notes
+
+- Never expose `GOOGLE_OAUTH_CLIENT_SECRET` in Blade, JS bundles, or client apps.
+- Store refresh tokens encrypted at rest.
+- Bind integration state to `bid` and validate authorization boundaries for all sync operations.
+- Rotate Google OAuth client secret immediately if exposure is suspected.
